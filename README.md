@@ -14,7 +14,7 @@ It completely removes the requirement for users to install Android Studio, confi
 
 ## 🔗 Project Repositories & Live Links
 
-* **🌐 Live Web Application:** [apkify-builder.vercel.app](https://apkify-builder.vercel.app)
+* **🌐 Live Web Application:** [apkify-builder.apk-in.workers.dev](https://apkify-builder.apk-in.workers.dev)
 * **💻 Frontend Repository:** [apkify-builder](https://github.com/raj40870-pixel/apkify-builder)
 * **⚙️ Backend Compiler Repository:** [apk-backend-](https://github.com/raj40870-pixel/apk-backend-)
 
