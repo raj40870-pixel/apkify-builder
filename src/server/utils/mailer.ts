@@ -1,8 +1,14 @@
 import nodemailer from 'nodemailer';
 
+function resolveEmailCredentials() {
+  return {
+    user: process.env.EMAIL_USER || process.env.SMTP_USER,
+    pass: process.env.EMAIL_PASS || process.env.SMTP_PASS,
+  };
+}
+
 export function getTransporter() {
-  const emailUser = process.env.EMAIL_USER;
-  const emailPass = process.env.EMAIL_PASS;
+  const { user: emailUser, pass: emailPass } = resolveEmailCredentials();
 
   if (!emailUser || !emailPass) {
     return null;
@@ -82,8 +88,9 @@ export async function sendOtpEmail(email: string, otp: string, type: 'signup' | 
     return { success: true, simulated: true };
   }
 
+  const { user: senderEmail } = resolveEmailCredentials();
   const mailOptions = {
-    from: `"APKify Builder" <${process.env.EMAIL_USER}>`,
+    from: `"APKify Builder" <${senderEmail}>`,
     to: email,
     subject: subject,
     html: htmlContent
@@ -134,8 +141,9 @@ export async function sendTicketReplyEmail(email: string, ticketSubject: string,
   }
 
   try {
+    const { user: senderEmail } = resolveEmailCredentials();
     const info = await transporter.sendMail({
-      from: `"APKify Builder Support" <${process.env.EMAIL_USER}>`,
+      from: `"APKify Builder Support" <${senderEmail}>`,
       to: email,
       subject: subject,
       html: htmlContent
