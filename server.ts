@@ -716,7 +716,7 @@ async function buildApkViaGitHubActions(
 
   sendProgress(20, 'Triggering GitHub Actions 16GB Cloud Runner...');
   try {
-
+  const dispatchStartedAt = Date.now();
   const dispatchUrl = `https://api.github.com/repos/${repoOwner}/${repoName}/actions/workflows/build-apk.yml/dispatches`;
   const dispatchRes = await fetch(dispatchUrl, {
     method: 'POST',
@@ -746,48 +746,73 @@ async function buildApkViaGitHubActions(
     throw new Error(`Failed to trigger GitHub Actions: ${dispatchRes.status} ${errText}`);
   }
 
-  sendProgress(20, 'GitHub Actions workflow started. Provisioning Android SDK & Java 17...');
+  sendProgress(22, 'GitHub Actions workflow queued. Waiting for cloud runner assignment...');
 
-  const runsUrl = `https://api.github.com/repos/${repoOwner}/${repoName}/actions/runs?event=workflow_dispatch&per_page=5`;
   let workflowRunId: number | null = null;
   const startTime = Date.now();
+  let lastPollErr = '';
 
-  while (!workflowRunId && Date.now() - startTime < 60000) {
-    await new Promise(r => setTimeout(r, 4000));
+  while (!workflowRunId && Date.now() - startTime < 150000) {
+    await new Promise(r => setTimeout(r, 3500));
     try {
+      const runsUrl = `https://api.github.com/repos/${repoOwner}/${repoName}/actions/workflows/build-apk.yml/runs?event=workflow_dispatch&per_page=15&_cb=${Date.now()}`;
       const runsRes = await fetch(runsUrl, {
         headers: {
           'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.github.v3+json',
+          'Accept': 'application/vnd.github+json',
+          'Cache-Control': 'no-cache',
           'User-Agent': 'APKify-Builder'
         }
       });
       if (runsRes.ok) {
         const runsData: any = await runsRes.json();
-        const latestRun = runsData.workflow_runs?.[0];
-        if (latestRun && new Date(latestRun.created_at).getTime() >= startTime - 15000) {
-          workflowRunId = latestRun.id;
+        const runs: any[] = runsData.workflow_runs || [];
+        // Prefer exact match by jobId embedded in run-name / display_title
+        const exactMatch = runs.find(
+          (r) =>
+            (typeof r.name === 'string' && r.name.includes(jobId)) ||
+            (typeof r.display_title === 'string' && r.display_title.includes(jobId))
+        );
+        if (exactMatch) {
+          workflowRunId = exactMatch.id;
+        } else {
+          const recentMatch = runs.find(
+            (r) => new Date(r.created_at).getTime() >= dispatchStartedAt - 30000
+          );
+          if (recentMatch) {
+            workflowRunId = recentMatch.id;
+          }
         }
+      } else {
+        lastPollErr = `HTTP ${runsRes.status}`;
+        console.warn(`[GitHub Actions] Poll runs returned ${runsRes.status}`);
       }
-    } catch (_) {}
+    } catch (pollErr: any) {
+      lastPollErr = pollErr.message;
+      console.warn('[GitHub Actions] Poll runs warning:', pollErr.message);
+    }
   }
 
   if (!workflowRunId) {
-    throw new Error('Timed out waiting for GitHub Actions workflow to start.');
+    throw new Error(`Timed out waiting for GitHub Actions workflow to start${lastPollErr ? ` (${lastPollErr})` : ''}.`);
   }
 
-  const singleRunUrl = `https://api.github.com/repos/${repoOwner}/${repoName}/actions/runs/${workflowRunId}`;
+  console.log(`[GitHub Actions] Matched workflow run ID ${workflowRunId} for job ${jobId}`);
+  sendProgress(26, 'GitHub Actions runner assigned. Provisioning Android SDK & Java 17...');
+
   let status = 'in_progress';
   let conclusion: string | null = null;
   let progressStep = 30;
 
-  while (status !== 'completed' && Date.now() - startTime < 360000) {
+  while (status !== 'completed' && Date.now() - startTime < 480000) {
     await new Promise(r => setTimeout(r, 5000));
     try {
+      const singleRunUrl = `https://api.github.com/repos/${repoOwner}/${repoName}/actions/runs/${workflowRunId}?_cb=${Date.now()}`;
       const runCheck = await fetch(singleRunUrl, {
         headers: {
           'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.github.v3+json',
+          'Accept': 'application/vnd.github+json',
+          'Cache-Control': 'no-cache',
           'User-Agent': 'APKify-Builder'
         }
       });
@@ -795,8 +820,8 @@ async function buildApkViaGitHubActions(
         const runObj: any = await runCheck.json();
         status = runObj.status;
         conclusion = runObj.conclusion;
-        if (status === 'in_progress') {
-          progressStep = Math.min(progressStep + 8, 88);
+        if (status === 'in_progress' || status === 'queued') {
+          progressStep = Math.min(progressStep + 6, 88);
           if (progressStep <= 45) sendProgress(progressStep, 'Setting up Android SDK 34 & Capacitor platform...');
           else if (progressStep <= 70) sendProgress(progressStep, 'Compiling Release APK with Gradle on 16GB runner...');
           else sendProgress(progressStep, 'Signing and packaging Release APK...');

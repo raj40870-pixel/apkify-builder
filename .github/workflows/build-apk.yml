@@ -1,4 +1,5 @@
 name: Build Android APK
+run-name: APK Build ${{ inputs.job_id }} (${{ inputs.app_name }})
 
 on:
   workflow_dispatch:
