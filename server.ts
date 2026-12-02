@@ -1701,7 +1701,7 @@ async function startServer() {
     <div class="badge"><span class="dot"></span> Service Status: Online</div>
     <h1>APKify Builder API</h1>
     <p>High-performance native Android APK builder service running Capacitor & Android SDK.</p>
-    <a href="https://apkify-builder.vercel.app" target="_blank">Open APKify Builder Web App &rarr;</a>
+    <a href="https://apkify-builder.apk-in.workers.dev" target="_blank">Open APKify Builder Web App &rarr;</a>
   </div>
 </body>
 </html>`);

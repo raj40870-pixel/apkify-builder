@@ -5,4 +5,4 @@ Disallow: /admin
 Disallow: /accounts/dashboard
 
 # Sitemap
-Sitemap: https://apkify-builder.vercel.app/sitemap.xml
+Sitemap: https://apkify-builder.apk-in.workers.dev/sitemap.xml
