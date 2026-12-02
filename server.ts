@@ -196,6 +196,10 @@ app.get('/api/diag', (req, res) => {
       ANDROID_HOME: process.env.ANDROID_HOME,
       PATH: process.env.PATH,
       K_SERVICE: process.env.K_SERVICE,
+      hasGithubToken: Boolean(process.env.GITHUB_TOKEN),
+      githubRepo: `${process.env.GITHUB_REPO_OWNER || 'raj40870-pixel'}/${process.env.GITHUB_REPO_NAME || 'apk-backend-'}`,
+      hasMongoUri: Boolean(process.env.MONGODB_URI || process.env.MONGODB_URL),
+      mongoReadyState: mongoose.connection.readyState,
     },
     tools: {
       curl: run('which curl'),
@@ -1638,7 +1642,16 @@ app.post('/api/build-apk', async (req, res) => {
     sendProgress(5, "Starting local environment...");
 
     const isPremiumDB = true; // 100% Watermark-Free for all APKs! Zero watermark & zero in-app ads.
-    
+
+    if (process.env.K_SERVICE && !process.env.GITHUB_TOKEN) {
+      sendProgress(0, 'Configuration Error', {
+        success: false,
+        error: 'GITHUB_TOKEN is missing on Cloud Run. Add GITHUB_TOKEN & MONGODB_URI in Cloud Run Variables & Secrets and redeploy.'
+      });
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
     const buildRunner = process.env.GITHUB_TOKEN
       ? buildApkViaGitHubActions(jobId, url || '', appName, packageId, sendProgress, htmlCode, zipData, isPremiumDB, iconUrl)
       : buildApkLocally(jobId, url || '', appName, packageId, iconUrl, sendProgress, htmlCode, zipData, isPremiumDB);
