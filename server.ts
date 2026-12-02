@@ -755,7 +755,8 @@ async function buildApkViaGitHubActions(
   while (!workflowRunId && Date.now() - startTime < 150000) {
     await new Promise(r => setTimeout(r, 3500));
     try {
-      const runsUrl = `https://api.github.com/repos/${repoOwner}/${repoName}/actions/workflows/build-apk.yml/runs?event=workflow_dispatch&per_page=15&_cb=${Date.now()}`;
+      // Do NOT pass ?event=workflow_dispatch query param (GitHub's filtered index lags/caches); filter in JS instead.
+      const runsUrl = `https://api.github.com/repos/${repoOwner}/${repoName}/actions/runs?per_page=20&_cb=${Date.now()}`;
       const runsRes = await fetch(runsUrl, {
         headers: {
           'Authorization': `Bearer ${token}`,
@@ -766,7 +767,9 @@ async function buildApkViaGitHubActions(
       });
       if (runsRes.ok) {
         const runsData: any = await runsRes.json();
-        const runs: any[] = runsData.workflow_runs || [];
+        const runs: any[] = (runsData.workflow_runs || []).filter(
+          (r: any) => !r.event || r.event === 'workflow_dispatch'
+        );
         // Prefer exact match by jobId embedded in run-name / display_title
         const exactMatch = runs.find(
           (r) =>
