@@ -6,6 +6,7 @@ import User from '../models/User.js';
 import Build from '../models/Build.js';
 import Ticket from '../models/Ticket.js';
 import { sendTicketReplyEmail } from '../utils/mailer.js';
+import { deleteApkFromGridFS } from '../utils/apkStorage.js';
 
 const router = express.Router();
 
@@ -245,11 +246,14 @@ router.delete('/builds/:id', requireAdmin, async (req: any, res: any) => {
     if (!build) return res.status(404).json({ success: false, error: 'Build record not found' });
 
     if (build.downloadUrl) {
-      const fileName = build.downloadUrl.replace('/apks/', '');
-      const filePath = path.join(process.cwd(), 'apks', fileName);
-      try {
-        await fs.unlink(filePath);
-      } catch (_) {}
+      const fileName = path.basename(build.downloadUrl.replace('/apks/', ''));
+      for (const dirName of ['apks', 'apk_removed', 'removed_apks']) {
+        const filePath = path.join(process.cwd(), dirName, fileName);
+        try {
+          await fs.unlink(filePath);
+        } catch (_) {}
+      }
+      await deleteApkFromGridFS(fileName).catch(() => {});
     }
 
     await Build.findByIdAndDelete(req.params.id);

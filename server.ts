@@ -20,6 +20,7 @@ import jwt from 'jsonwebtoken';
 import User from './src/server/models/User.js';
 import Build from './src/server/models/Build.js';
 import AdmZip from 'adm-zip';
+import { saveApkToGridFS, streamApkFromGridFS, deleteApkFromGridFS } from './src/server/utils/apkStorage.js';
 dotenv.config({ path: '.env.local' });
 
 // Connect MongoDB on startup with retry logic
@@ -81,7 +82,8 @@ async function handleApkFileMovement(downloadUrl: string | undefined, targetActi
       if (existsSync(activePath)) await fs.unlink(activePath).catch(() => {});
       if (existsSync(removedPath1)) await fs.unlink(removedPath1).catch(() => {});
       if (existsSync(removedPath2)) await fs.unlink(removedPath2).catch(() => {});
-      console.log(`[StorageEngine] Permanently deleted APK "${fileName}" from storage`);
+      await deleteApkFromGridFS(fileName).catch(() => {});
+      console.log(`[StorageEngine] Permanently deleted APK "${fileName}" from disk and GridFS`);
     }
   } catch (err: any) {
     console.warn(`[StorageEngine] APK file operation (${targetAction}) note:`, err.message);
@@ -106,20 +108,30 @@ app.get('/apks/:filename', async (req, res, next) => {
     const localPath = path.join(process.cwd(), 'apks', filename);
     const cleanDownloadName = filename.replace(/_build_\d+_[a-zA-Z0-9]+(?=\.apk$)/, '');
 
-    // 1. Serve directly from verified backend apks/ storage
+    // 1. Serve directly from local instance apks/ cache if present
     if (existsSync(localPath)) {
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
       res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
       return res.sendFile(localPath);
     }
 
-    // 2. Legacy fallback: check un-suffixed filename if present on disk
+    // 2. Stream from persistent MongoDB GridFS (survives Cloud Run scaling/restarts & works across all instances)
+    const servedFromGridFS = await streamApkFromGridFS(filename, res, cleanDownloadName, localPath);
+    if (servedFromGridFS) {
+      return;
+    }
+
+    // 3. Legacy fallback: check un-suffixed filename on local disk or GridFS
     if (cleanDownloadName !== filename) {
       const legacyPath = path.join(process.cwd(), 'apks', cleanDownloadName);
       if (existsSync(legacyPath)) {
         res.setHeader('Content-Type', 'application/vnd.android.package-archive');
         res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
         return res.sendFile(legacyPath);
+      }
+      const servedLegacyGridFS = await streamApkFromGridFS(cleanDownloadName, res, cleanDownloadName, legacyPath);
+      if (servedLegacyGridFS) {
+        return;
       }
     }
 
@@ -454,7 +466,10 @@ async function storeAndVerifyApkFromGitHub(opts: {
     throw new Error(`Backend APK verification failed: ${check.reason}`);
   }
 
-  console.log(`[StorageEngine] ✅ Verified & cloned APK into backend apks/: ${path.basename(destPath)} (${(check.sizeBytes / 1024 / 1024).toFixed(2)} MB)`);
+  // Persist verified APK clone in MongoDB GridFS so all Cloud Run instances & restarts can serve it
+  await saveApkToGridFS(path.basename(destPath), destPath, check.sizeBytes);
+
+  console.log(`[StorageEngine] ✅ Verified & cloned APK into backend apks/ + GridFS: ${path.basename(destPath)} (${(check.sizeBytes / 1024 / 1024).toFixed(2)} MB)`);
   return { assetId: matchedAssetId, sizeBytes: check.sizeBytes };
 }
 
@@ -1360,6 +1375,8 @@ async function buildApkLocally(
       await fs.unlink(finalApkPath).catch(() => {});
       throw new Error(`Local APK verification failed: ${check.reason}`);
     }
+
+    await saveApkToGridFS(apkFilename, finalApkPath, check.sizeBytes);
 
     const sizeMb = (check.sizeBytes / (1024 * 1024)).toFixed(2);
     fs.rm(tempDir, { recursive: true, force: true }).catch(err => console.error("Temp cleanup error:", err));
