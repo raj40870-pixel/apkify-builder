@@ -96,7 +96,7 @@ app.use(cors({
 app.options('*', cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
-// Direct Cloud Run APK Download Streamer & Automatic Local Cache
+// Direct Backend APK Download Streamer (Serves Verified Local APKs from apks/ Vault)
 app.get('/apks/:filename', async (req, res, next) => {
   try {
     const rawFilename = req.params.filename;
@@ -104,26 +104,37 @@ app.get('/apks/:filename', async (req, res, next) => {
     if (!filename.endsWith('.apk')) return next();
 
     const localPath = path.join(process.cwd(), 'apks', filename);
+    const cleanDownloadName = filename.replace(/_build_\d+_[a-zA-Z0-9]+(?=\.apk$)/, '');
 
-    // 1. If file already exists locally in apks/ directory, deliver directly
+    // 1. Serve directly from verified backend apks/ storage
     if (existsSync(localPath)) {
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
       return res.sendFile(localPath);
     }
 
-    // 2. If instance restarted or older build, pull into local apks/ cache transparently
+    // 2. Legacy fallback: check un-suffixed filename if present on disk
+    if (cleanDownloadName !== filename) {
+      const legacyPath = path.join(process.cwd(), 'apks', cleanDownloadName);
+      if (existsSync(legacyPath)) {
+        res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+        res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
+        return res.sendFile(legacyPath);
+      }
+    }
+
+    // 3. Optional legacy GitHub fallback only for older pre-migration builds
     const repoOwner = process.env.GITHUB_REPO_OWNER || 'raj40870-pixel';
     const repoName = process.env.GITHUB_REPO_NAME || 'apk-backend-';
-    const githubUrl = `https://github.com/${repoOwner}/${repoName}/releases/download/builds/${filename}`;
+    const githubUrl = `https://github.com/${repoOwner}/${repoName}/releases/download/builds/${cleanDownloadName}`;
 
     const remoteRes = await fetch(githubUrl);
     if (remoteRes.ok) {
       const arrayBuffer = await remoteRes.arrayBuffer();
       await fs.writeFile(localPath, Buffer.from(arrayBuffer));
-      console.log(`[StorageEngine] Streamed & cached ${filename} locally in apks/ (${(arrayBuffer.byteLength / 1024 / 1024).toFixed(2)} MB)`);
+      console.log(`[StorageEngine] Recovered legacy APK ${filename} into apks/ (${(arrayBuffer.byteLength / 1024 / 1024).toFixed(2)} MB)`);
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${cleanDownloadName}"`);
       return res.sendFile(localPath);
     }
 
@@ -322,6 +333,193 @@ async function ensureLinuxJavaAndSdk(sendProgress: (p: number, s: string) => voi
 
   process.env.PATH = `${sdkHome}/cmdline-tools/latest/bin:${sdkHome}/platform-tools:${process.env.PATH}`;
   console.log('[AutoSdk] Android SDK ready at:', sdkHome);
+}
+
+function buildGitHubHeaders(token: string, accept: string = 'application/vnd.github.v3+json') {
+  return {
+    'Authorization': `Bearer ${token}`,
+    'Accept': accept,
+    'User-Agent': 'APKify-Builder'
+  };
+}
+
+async function verifyStoredApkFile(filePath: string): Promise<{ valid: boolean; sizeBytes: number; reason?: string }> {
+  if (!existsSync(filePath)) {
+    return { valid: false, sizeBytes: 0, reason: 'APK file does not exist on backend disk' };
+  }
+  const stat = await fs.stat(filePath);
+  if (!stat.isFile() || stat.size < 100 * 1024) {
+    return { valid: false, sizeBytes: stat.size, reason: `APK file size invalid (${stat.size} bytes)` };
+  }
+  const fh = await fs.open(filePath, 'r');
+  try {
+    const header = Buffer.alloc(4);
+    await fh.read(header, 0, 4, 0);
+    // Standard APK/ZIP archives must begin with PK (0x50 0x4B)
+    if (header[0] !== 0x50 || header[1] !== 0x4B) {
+      return { valid: false, sizeBytes: stat.size, reason: 'Invalid APK binary header (missing PK signature)' };
+    }
+  } finally {
+    await fh.close();
+  }
+  return { valid: true, sizeBytes: stat.size };
+}
+
+async function storeAndVerifyApkFromGitHub(opts: {
+  token: string;
+  repoOwner: string;
+  repoName: string;
+  githubApkName: string;
+  workflowRunId: number;
+  destPath: string;
+}): Promise<{ assetId: number | null; sizeBytes: number }> {
+  const { token, repoOwner, repoName, githubApkName, workflowRunId, destPath } = opts;
+  const tmpPath = `${destPath}.tmp_${Date.now()}`;
+  let matchedAssetId: number | null = null;
+  let storedBuffer: Buffer | null = null;
+
+  // Strategy 1: Fetch via GitHub Releases API (works for both public and private repos)
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      const releaseRes = await fetch(
+        `https://api.github.com/repos/${repoOwner}/${repoName}/releases/tags/builds`,
+        { headers: buildGitHubHeaders(token, 'application/vnd.github+json') }
+      );
+      if (releaseRes.ok) {
+        const releaseData: any = await releaseRes.json();
+        const assets: any[] = releaseData.assets || [];
+        // Prefer newest matching asset in case of same app name
+        const matching = assets
+          .filter((a) => a.name === githubApkName)
+          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+        if (matching.length > 0) {
+          matchedAssetId = matching[0].id;
+          const assetRes = await fetch(matching[0].url, {
+            headers: buildGitHubHeaders(token, 'application/octet-stream')
+          });
+          if (assetRes.ok) {
+            storedBuffer = Buffer.from(await assetRes.arrayBuffer());
+            break;
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn(`[StorageEngine] Release download attempt ${attempt} note:`, err.message);
+    }
+    if (attempt < 4) await new Promise((r) => setTimeout(r, 2500));
+  }
+
+  // Strategy 2: Fallback to GitHub Actions Workflow Run Artifact ZIP
+  if (!storedBuffer) {
+    try {
+      const artifactsRes = await fetch(
+        `https://api.github.com/repos/${repoOwner}/${repoName}/actions/runs/${workflowRunId}/artifacts`,
+        { headers: buildGitHubHeaders(token, 'application/vnd.github+json') }
+      );
+      if (artifactsRes.ok) {
+        const artifactsData: any = await artifactsRes.json();
+        const artifact = (artifactsData.artifacts || []).find((a: any) => a.name === githubApkName || a.name.endsWith('.apk'))
+          || artifactsData.artifacts?.[0];
+
+        if (artifact?.archive_download_url) {
+          const zipRes = await fetch(artifact.archive_download_url, {
+            headers: buildGitHubHeaders(token, 'application/vnd.github+json')
+          });
+          if (zipRes.ok) {
+            const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+            const zip = new AdmZip(zipBuf);
+            const apkEntry = zip.getEntries().find((e) => !e.isDirectory && e.entryName.endsWith('.apk'));
+            if (apkEntry) {
+              storedBuffer = apkEntry.getData();
+            }
+          }
+        }
+      }
+    } catch (artErr: any) {
+      console.warn('[StorageEngine] Artifact fallback note:', artErr.message);
+    }
+  }
+
+  if (!storedBuffer) {
+    throw new Error(`Failed to fetch built APK (${githubApkName}) from GitHub into backend storage.`);
+  }
+
+  await fs.writeFile(tmpPath, storedBuffer);
+  await fs.rename(tmpPath, destPath);
+
+  const check = await verifyStoredApkFile(destPath);
+  if (!check.valid) {
+    await fs.unlink(destPath).catch(() => {});
+    throw new Error(`Backend APK verification failed: ${check.reason}`);
+  }
+
+  console.log(`[StorageEngine] ✅ Verified & cloned APK into backend apks/: ${path.basename(destPath)} (${(check.sizeBytes / 1024 / 1024).toFixed(2)} MB)`);
+  return { assetId: matchedAssetId, sizeBytes: check.sizeBytes };
+}
+
+async function purgeBuiltApkFromGitHub(opts: {
+  token: string;
+  repoOwner: string;
+  repoName: string;
+  githubApkName: string;
+  workflowRunId: number;
+  assetId: number | null;
+}) {
+  const { token, repoOwner, repoName, githubApkName, workflowRunId, assetId } = opts;
+
+  // 1. Delete release asset from GitHub Releases (only after backend clone is verified)
+  try {
+    let targetAssetIds: number[] = assetId ? [assetId] : [];
+    if (targetAssetIds.length === 0) {
+      const releaseRes = await fetch(
+        `https://api.github.com/repos/${repoOwner}/${repoName}/releases/tags/builds`,
+        { headers: buildGitHubHeaders(token, 'application/vnd.github+json') }
+      );
+      if (releaseRes.ok) {
+        const releaseData: any = await releaseRes.json();
+        targetAssetIds = (releaseData.assets || [])
+          .filter((a: any) => a.name === githubApkName)
+          .map((a: any) => a.id);
+      }
+    }
+
+    for (const id of targetAssetIds) {
+      const delRes = await fetch(
+        `https://api.github.com/repos/${repoOwner}/${repoName}/releases/assets/${id}`,
+        { method: 'DELETE', headers: buildGitHubHeaders(token, 'application/vnd.github+json') }
+      );
+      if (delRes.ok || delRes.status === 404) {
+        console.log(`[GitHubCleanup] 🗑️ Removed release APK asset ${githubApkName} (ID: ${id}) from GitHub.`);
+      } else {
+        console.warn(`[GitHubCleanup] Release asset delete returned ${delRes.status} for ID ${id}`);
+      }
+    }
+  } catch (err: any) {
+    console.warn('[GitHubCleanup] Release asset cleanup warning:', err.message);
+  }
+
+  // 2. Delete workflow run artifacts from GitHub Actions
+  try {
+    const artifactsRes = await fetch(
+      `https://api.github.com/repos/${repoOwner}/${repoName}/actions/runs/${workflowRunId}/artifacts`,
+      { headers: buildGitHubHeaders(token, 'application/vnd.github+json') }
+    );
+    if (artifactsRes.ok) {
+      const artifactsData: any = await artifactsRes.json();
+      for (const art of artifactsData.artifacts || []) {
+        const delArtRes = await fetch(
+          `https://api.github.com/repos/${repoOwner}/${repoName}/actions/artifacts/${art.id}`,
+          { method: 'DELETE', headers: buildGitHubHeaders(token, 'application/vnd.github+json') }
+        );
+        if (delArtRes.ok || delArtRes.status === 404) {
+          console.log(`[GitHubCleanup] 🗑️ Removed workflow artifact "${art.name}" (ID: ${art.id}) from GitHub.`);
+        }
+      }
+    }
+  } catch (artErr: any) {
+    console.warn('[GitHubCleanup] Workflow artifact cleanup warning:', artErr.message);
+  }
 }
 
 async function purgeGitHubAsset(token: string, repoOwner: string, repoName: string, filePath: string) {
@@ -596,34 +794,46 @@ async function buildApkViaGitHubActions(
     throw new Error(`GitHub Actions build ${conclusion || 'failed'}.`);
   }
 
-  sendProgress(95, 'Storing compiled APK in backend storage...');
+  sendProgress(94, 'Cloning and verifying compiled APK in backend storage...');
 
   const sanitizedAppName = appName.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const finalApkName = `${sanitizedAppName}.apk`;
+  const githubApkName = `${sanitizedAppName}.apk`;
+  const storedApkName = `${sanitizedAppName}_${jobId}.apk`;
   const apksDir = path.join(process.cwd(), 'apks');
   await fs.mkdir(apksDir, { recursive: true }).catch(() => {});
-  const localApkPath = path.join(apksDir, finalApkName);
+  const localApkPath = path.join(apksDir, storedApkName);
 
-  // Download compiled APK binary from GitHub runner into backend's apks/ folder
-  const githubReleaseUrl = `https://github.com/${repoOwner}/${repoName}/releases/download/builds/${finalApkName}`;
-  try {
-    const apkRes = await fetch(githubReleaseUrl);
-    if (apkRes.ok) {
-      const arrayBuffer = await apkRes.arrayBuffer();
-      await fs.writeFile(localApkPath, Buffer.from(arrayBuffer));
-      console.log(`[StorageEngine] Stored ${finalApkName} in backend apks/ folder (${(arrayBuffer.byteLength / 1024 / 1024).toFixed(2)} MB)`);
-    } else {
-      console.warn(`[StorageEngine] Failed to fetch APK from GitHub release: ${apkRes.status} ${apkRes.statusText}`);
-    }
-  } catch (dlErr: any) {
-    console.error(`[StorageEngine] Error downloading APK to local apks/ storage:`, dlErr.message);
-  }
+  // 1. Download compiled APK binary from GitHub into backend apks/ & verify integrity
+  const { assetId, sizeBytes } = await storeAndVerifyApkFromGitHub({
+    token,
+    repoOwner,
+    repoName,
+    githubApkName,
+    workflowRunId,
+    destPath: localApkPath
+  });
 
-  // Direct backend download URL - served straight from Cloud Run's apks/ folder!
-  const backendDownloadUrl = `/apks/${finalApkName}`;
+  const sizeMb = `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
+
+  // 2. Backend clone verified on disk -> immediately remove APK copy from GitHub Releases & Actions Artifacts
+  sendProgress(98, 'APK verified on backend. Removing temporary APK from GitHub...');
+  await purgeBuiltApkFromGitHub({
+    token,
+    repoOwner,
+    repoName,
+    githubApkName,
+    workflowRunId,
+    assetId
+  });
+
+  // Direct backend download URL - served straight from backend apks/ vault!
+  const backendDownloadUrl = `/apks/${storedApkName}`;
 
   sendProgress(100, 'Completed', {
     success: true,
+    verifiedStored: true,
+    githubCleaned: true,
+    size: sizeMb,
     downloadUrl: backendDownloadUrl
   });
 
@@ -1140,19 +1350,28 @@ async function buildApkLocally(
       throw new Error("Compilation output missing: release APK file was not generated.");
     }
 
-    const apkFilename = `${appName.replace(/[^a-zA-Z0-9_]/g, '_')}.apk`;
+    const sanitizedAppName = appName.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const apkFilename = `${sanitizedAppName}_${jobId}.apk`;
     const finalApkPath = path.join(apksDir, apkFilename);
     await fs.copyFile(apkPath, finalApkPath);
 
-    const stats = await fs.stat(finalApkPath);
-    const sizeMb = (stats.size / (1024 * 1024)).toFixed(2);
+    const check = await verifyStoredApkFile(finalApkPath);
+    if (!check.valid) {
+      await fs.unlink(finalApkPath).catch(() => {});
+      throw new Error(`Local APK verification failed: ${check.reason}`);
+    }
+
+    const sizeMb = (check.sizeBytes / (1024 * 1024)).toFixed(2);
     fs.rm(tempDir, { recursive: true, force: true }).catch(err => console.error("Temp cleanup error:", err));
 
+    const backendDownloadUrl = `/apks/${apkFilename}`;
     sendProgress(100, "Completed", {
       success: true,
-      downloadUrl: `/apks/${apkFilename}`,
+      verifiedStored: true,
+      downloadUrl: backendDownloadUrl,
       size: `${sizeMb}MB`
     });
+    return backendDownloadUrl;
   }
 }
 
@@ -1381,10 +1600,12 @@ app.post('/api/build-apk', async (req, res) => {
 
     buildRunner
       .then(async (resultUrl) => {
-        // Build successful, add to history
+        // Build successful, add to history using exact verified backend /apks/ path
         if (finalUserId) {
-          const apkFilename = `${appName.replace(/[^a-zA-Z0-9_]/g, '_')}.apk`;
-          const finalDownloadUrl = `/apks/${apkFilename}`;
+          const fallbackName = `${appName.replace(/[^a-zA-Z0-9_-]/g, '_')}_${jobId}.apk`;
+          const finalDownloadUrl = (typeof resultUrl === 'string' && resultUrl.startsWith('/apks/'))
+            ? resultUrl
+            : `/apks/${fallbackName}`;
 
           const activeExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000); // 30-Day Active Retention
           await Build.create({
@@ -1606,9 +1827,9 @@ const runSmartStoragePurgeEngine = async () => {
       if (existsSync(vaultDir)) {
         const files = await fs.readdir(vaultDir);
         const apkFiles = files.filter(f => f.endsWith('.apk'));
-        const MAX_REMOVED_FILES = isHighStorageUsage ? 5 : 30; // Shrink to 5 if >= 80% full
+        const MAX_REMOVED_FILES = 30;
         if (apkFiles.length > MAX_REMOVED_FILES || isHighStorageUsage) {
-          console.log(`[StorageEngine] Pruning vault in ${path.basename(vaultDir)} (Files: ${apkFiles.length}, 80% Alert: ${isHighStorageUsage})`);
+          console.log(`[StorageEngine] Pruning deleted vault in ${path.basename(vaultDir)} (Files: ${apkFiles.length}, 80% Alert: ${isHighStorageUsage})`);
           const fileStats = await Promise.all(
             apkFiles.map(async (f) => {
               const p = path.join(vaultDir, f);
@@ -1617,8 +1838,8 @@ const runSmartStoragePurgeEngine = async () => {
             })
           );
           fileStats.sort((a, b) => a.mtime - b.mtime); // Oldest first
-          const pruneTarget = isHighStorageUsage 
-            ? Math.max(apkFiles.length - 5, Math.ceil(apkFiles.length * 0.5))
+          const pruneTarget = isHighStorageUsage
+            ? Math.ceil(apkFiles.length * 0.5)
             : (apkFiles.length - MAX_REMOVED_FILES);
 
           if (pruneTarget > 0) {

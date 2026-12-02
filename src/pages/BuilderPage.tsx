@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import JSZip from 'jszip';
 import { motion, AnimatePresence } from 'motion/react';
-import { Upload, Link as LinkIcon, AlertTriangle, FileArchive, Smartphone, FileCode, Image as ImageIcon, Box, Code2, LogOut, LayoutDashboard, Loader2, CheckCircle2, XCircle, Globe } from 'lucide-react';
+import { Upload, Link as LinkIcon, AlertTriangle, FileArchive, Smartphone, FileCode, Image as ImageIcon, Box, Code2, LogOut, LayoutDashboard, Loader2, CheckCircle2, XCircle, Globe, Download, ShieldCheck } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
@@ -26,6 +26,12 @@ export default function BuilderPage() {
   const [urlError, setUrlError] = useState('');
   const [isBuilding, setIsBuilding] = useState(false);
   const [buildStep, setBuildStep] = useState(0);
+  const [completedBuild, setCompletedBuild] = useState<{
+    appName: string;
+    downloadUrl: string;
+    size?: string;
+    verifiedStored?: boolean;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const iconInputRef = useRef<HTMLInputElement>(null);
   const [, forceUpdate] = useState({});
@@ -215,6 +221,7 @@ export default function BuilderPage() {
 
 
     setIsBuilding(true);
+    setCompletedBuild(null);
     setBuildProgress(0);
     setBuildStage('Initializing...');
     
@@ -322,6 +329,51 @@ export default function BuilderPage() {
       const decoder = new TextDecoder();
       let buffer = '';
 
+      const handleProgressLine = (rawLine: string): boolean => {
+        if (!rawLine.trim()) return false;
+        let data: any;
+        try {
+          data = JSON.parse(rawLine);
+        } catch (err: any) {
+          console.error('Failed to parse progress chunk:', err);
+          throw new Error(err.message || 'Error parsing build update.');
+        }
+
+        if (data.progress !== undefined) {
+          setBuildProgress(data.progress);
+        }
+        if (data.stage !== undefined) {
+          setBuildStage(data.stage);
+        }
+        if (data.progress === 100 && data.downloadUrl) {
+          try {
+            const h = JSON.parse(localStorage.getItem('buildHistory') || '[]');
+            const idx = h.findIndex((x: any) => x.id === localBuildId);
+            if (idx !== -1) {
+              h[idx].status = 'Completed';
+              h[idx].progress = 100;
+              h[idx].downloadUrl = data.downloadUrl;
+              localStorage.setItem('buildHistory', JSON.stringify(h));
+            }
+          } catch (_) {}
+          fetchMe().catch(() => {});
+          const fullDownloadUrl = data.downloadUrl.startsWith('http') ? data.downloadUrl : `${API_BASE_URL}${data.downloadUrl}`;
+          setCompletedBuild({
+            appName,
+            downloadUrl: fullDownloadUrl,
+            size: data.size,
+            verifiedStored: data.verifiedStored
+          });
+          window.location.href = fullDownloadUrl;
+          setTimeout(() => { setIsBuilding(false); }, 1500);
+          return true;
+        }
+        if (data.progress === 0 || data.success === false) {
+          throw new Error(data.error || 'Build failed on server.');
+        }
+        return false;
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -331,38 +383,12 @@ export default function BuilderPage() {
         buffer = lines.pop() || '';
 
         for (const line of lines) {
-          if (line.trim()) {
-            try {
-              const data = JSON.parse(line);
-              if (data.progress !== undefined) {
-                setBuildProgress(data.progress);
-              }
-              if (data.stage !== undefined) {
-                setBuildStage(data.stage);
-              }
-              if (data.progress === 100 && data.downloadUrl) {
-                // Mark Completed in history
-                try {
-                  const h = JSON.parse(localStorage.getItem('buildHistory') || '[]');
-                  const idx = h.findIndex((x: any) => x.id === localBuildId);
-                  if (idx !== -1) { h[idx].status = 'Completed'; h[idx].progress = 100; h[idx].downloadUrl = data.downloadUrl; localStorage.setItem('buildHistory', JSON.stringify(h)); }
-                } catch (_) {}
-                // Trigger auto download
-                fetchMe().catch(() => {});
-                const fullDownloadUrl = data.downloadUrl.startsWith('http') ? data.downloadUrl : `${API_BASE_URL}${data.downloadUrl}`;
-                window.location.href = fullDownloadUrl;
-                setTimeout(() => { setIsBuilding(false); }, 2000);
-                return;
-              }
-              if (data.progress === 0 || data.success === false) {
-                throw new Error(data.error || 'Build failed on server.');
-              }
-            } catch (err: any) {
-              console.error('Failed to parse progress chunk:', err);
-              throw new Error(err.message || 'Error parsing build update.');
-            }
-          }
+          if (handleProgressLine(line)) return;
         }
+      }
+
+      if (buffer.trim()) {
+        handleProgressLine(buffer);
       }
 
     } catch (e: any) {
@@ -727,6 +753,40 @@ export default function BuilderPage() {
                 const progressLine = `[${'█'.repeat(solidCount)}${'-'.repeat(dashCount)}] ${buildProgress}% ${buildStage}`;
                 return progressLine;
               })()}
+            </div>
+          )}
+
+          {!isBuilding && completedBuild && (
+            <div className="mt-8 p-6 rounded-3xl bg-emerald-500/10 border border-emerald-500/30 flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-6 h-6 text-emerald-400" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-white text-lg">
+                    {completedBuild.appName}.apk is Ready
+                  </h3>
+                  <p className="text-xs text-emerald-300/80 mt-0.5">
+                    {completedBuild.verifiedStored ? 'Verified & stored in backend cloud vault' : 'Build completed'}
+                    {completedBuild.size ? ` • ${completedBuild.size}` : ''}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-3">
+                <a
+                  href={completedBuild.downloadUrl}
+                  download
+                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm flex items-center gap-2 transition-colors shadow-lg shadow-emerald-900/30"
+                >
+                  <Download className="w-4 h-4" /> Download APK
+                </a>
+                <Link
+                  to="/accounts/dashboard"
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white/90 font-semibold text-sm transition-colors"
+                >
+                  Dashboard
+                </Link>
+              </div>
             </div>
           )}
 
